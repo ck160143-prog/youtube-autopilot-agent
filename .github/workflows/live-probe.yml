@@ -7,6 +7,7 @@ on: push
 
 permissions:
   contents: read
+  pull-requests: write
 
 jobs:
   probe:
@@ -16,6 +17,7 @@ jobs:
       - name: Measure the public URL
         run: |
           set -u
+          exec > >(tee /tmp/probe.txt) 2>&1
           BASE="https://youtube-autopilot-agent-1.onrender.com"
           probe () {
             local label="$1"; shift
@@ -44,3 +46,17 @@ jobs:
             -H "Content-Type: application/json" \
             -d '{"username":"probe_visitor2","password":"probe-password-123","bootstrapToken":"not-the-real-token-000"}' \
             "$BASE/api/auth/register"
+      - name: Publish the measurement as a PR comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "### Live probe (automated, read-only, no secrets)"
+            echo ""
+            echo "Target: https://youtube-autopilot-agent-1.onrender.com"
+            echo ""
+            echo '```'
+            cat /tmp/probe.txt
+            echo '```'
+          } > /tmp/comment.md
+          gh pr comment 32 --repo "$GITHUB_REPOSITORY" --body-file /tmp/comment.md
