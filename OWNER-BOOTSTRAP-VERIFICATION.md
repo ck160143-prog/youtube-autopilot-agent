@@ -162,3 +162,25 @@ owner would have been `curl`, which would have made the feature unusable.
    `storage.durable: true`.
 
 Step 4 is manual by design: nothing in the code rotates the environment for you.
+
+---
+
+## 9. Re-verification after the workspace reset (this session)
+
+The checkout was found sitting on the branch's base commit with the work
+untracked, while `origin` still held every commit. Nothing was discarded: a
+tarball backup was taken, the tree was restored to the pushed commit, and
+`git diff HEAD` is now empty. Everything below was measured again on that tree.
+
+**Second hollow control found and fixed.** Re-running the revert-verification
+showed that "a legacy raw-id session file stops working" passed against code
+with the prune removed: a raw id can never match a `sha256` key anyway, so the
+memory-only delete proved nothing, and the id stayed in `sessions.json` until the
+next save. That is a real defect (a credential left on disk), not just a weak
+test. `load()` now rewrites the file when it drops anything, and the test asserts
+the id is gone **from the file**.
+
+A second mistake in the same sweep: the cookie-flag revert was first applied to
+`server.js` (`cookieOptions`, which builds the YouTube cookie) instead of
+`lib/auth.js` (`cookieHeader`, the session cookie), so it "passed" for the wrong
+reason. Applied to the right function, the test fails as it should.

@@ -9,6 +9,11 @@ services:
     # Production tracks main only. Preview environments are created per PR by
     # Render's repo binding and are not a production deploy.
     branch: main
+    # A merge must never become an unapproved production deploy. Render defaults
+    # autoDeploy to true, so without this key merging to main pushes new code
+    # live. With it, a deploy is always an explicit action in the dashboard.
+    # (Best effort: it only applies where this Blueprint manages the service.)
+    autoDeploy: false
     # Lockfile-exact install: no version drift between CI and production.
     # jsdom is only used by the UI tests, so it is excluded from the runtime
     # install: on a 512 MB free instance it is pure memory and disk pressure,
