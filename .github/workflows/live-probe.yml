@@ -30,6 +30,9 @@ jobs:
             echo "bytes=$(wc -c < "$out" 2>/dev/null || echo 0)"
             rm -f "$out"
           }
+          echo "== auth status, full body (privacy check: no secrets) =="
+          curl -sS -m 60 "$BASE/api/auth/status" | head -c 900; echo
+          echo
           echo "== health (liveness) =="
           probe "GET /api/health" "$BASE/api/health"
           echo "== auth status (the gate's own report) =="
