@@ -122,6 +122,11 @@ test("a legacy raw-id session file stops working instead of staying valid", asyn
   try {
     const replay = await fetch(restarted.base + "/api/projects", { headers: { Cookie: "baba_session=" + legacyId } });
     assert.equal(replay.status, 401, "a legacy raw-id session must be dropped, not honoured");
+
+    // Dropped from the file too: a credential that is merely ignored in memory is
+    // still sitting on disk for the next reader.
+    const onDisk = fs.readFileSync(path.join(dataDir, "sessions.json"), "utf8");
+    assert.equal(onDisk.includes(legacyId), false, "the legacy id must be gone from the file, not just ignored");
   } finally {
     restarted.http.close();
   }
