@@ -17,6 +17,8 @@ jobs:
       - name: Read the three responses
         run: |
           set -u
+          # Every line below is captured for the PR comment.
+          exec > >(tee /tmp/verify.txt) 2>&1
           BASE="https://youtube-autopilot-agent-1.onrender.com"
 
           echo "== 1. GET /api/health =="
@@ -64,7 +66,6 @@ jobs:
           fi
           echo
           echo "== note: these two attempts used 2 of the 10 auth requests allowed per minute =="
-        | tee /tmp/verify.txt
 
       - name: Publish the measurement as a PR comment
         env:
