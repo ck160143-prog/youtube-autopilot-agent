@@ -1,0 +1,81 @@
+name: Live verify (temporary, read-only, no secrets)
+# TEMPORARY, read-only verification of the deployed service. No credential, no
+# real token, no state change: two register attempts that must both be refused.
+# Deleted again immediately after the measurement; never merged to main.
+on: push
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Read the responses
+        run: |
+          set -u
+          exec > >(tee /tmp/verify.txt) 2>&1
+          BASE="https://youtube-autopilot-agent-1.onrender.com"
+
+          echo "== 1. GET /api/health =="
+          code=$(curl -sS -m 60 -o health.json -w "%{http_code}" "$BASE/api/health" || echo 000)
+          echo "http_status=$code"
+          cat health.json; echo
+          echo "bytes=$(wc -c < health.json)"
+          echo
+
+          echo "== 2. GET /api/auth/status =="
+          code=$(curl -sS -m 60 -o status.json -w "%{http_code}" "$BASE/api/auth/status" || echo 000)
+          echo "http_status=$code"
+          cat status.json; echo
+          echo "bytes=$(wc -c < status.json)"
+          echo
+
+          echo "== 3. POST /api/auth/register, no token =="
+          code=$(curl -sS -m 60 -o reg_a.json -w "%{http_code}" -X POST \
+            -H "Content-Type: application/json" \
+            -d '{"username":"probe_no_token","password":"probe-password-123"}' \
+            "$BASE/api/auth/register" || echo 000)
+          echo "http_status=$code"
+          cat reg_a.json; echo
+          echo "bytes=$(wc -c < reg_a.json)"
+          echo "sha256=$(sha256sum reg_a.json | cut -d' ' -f1)"
+          echo
+
+          echo "== 4. POST /api/auth/register, WRONG token (never the real one) =="
+          code=$(curl -sS -m 60 -o reg_b.json -w "%{http_code}" -X POST \
+            -H "Content-Type: application/json" \
+            -d '{"username":"probe_bad_token","password":"probe-password-123","bootstrapToken":"definitely-not-the-real-token-000000"}' \
+            "$BASE/api/auth/register" || echo 000)
+          echo "http_status=$code"
+          cat reg_b.json; echo
+          echo "bytes=$(wc -c < reg_b.json)"
+          echo "sha256=$(sha256sum reg_b.json | cut -d' ' -f1)"
+          echo
+
+          echo "== 4b. are the two refusals byte-identical? =="
+          if cmp -s reg_a.json reg_b.json; then
+            echo "IDENTICAL (same bytes, same length) -> no oracle"
+          else
+            echo "DIFFERENT -> a token-guessing oracle exists"
+            diff reg_a.json reg_b.json || true
+          fi
+          echo
+          echo "== note: 2 of the 10 auth requests allowed per minute were used =="
+
+      - name: Publish the measurement as a PR comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "### Live verify (automated, read-only, no secrets)"
+            echo ""
+            echo "Target: https://youtube-autopilot-agent-1.onrender.com"
+            echo ""
+            echo '```'
+            cat /tmp/verify.txt
+            echo '```'
+          } > /tmp/comment.md
+          gh pr comment 32 --repo "$GITHUB_REPOSITORY" --body-file /tmp/comment.md
