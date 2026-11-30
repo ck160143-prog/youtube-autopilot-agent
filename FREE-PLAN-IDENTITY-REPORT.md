@@ -247,3 +247,35 @@ when the fix is removed.
   (failed once in CI, passed on re-run and 3/3 locally); unrelated to this work.
 
 **Not merged, not deployed, no environment variable changed, no bootstrap run.**
+
+---
+
+## Merge record (PR #33 → `main`)
+
+| Item | Value |
+|---|---|
+| PR | #33 — `arena/9e73f06f-youtube-autopilot-agent` → `main` |
+| Merged at | 2026-11-30T04:36:25Z |
+| Method | merge commit (no squash, no rebase) |
+| Merge commit | `ce0f1e27bb63e2071ba1fc2b875b0891c9a02246` (`ce0f1e2`) |
+| Parents | `0041a43` (previous main) + `10bd284` (reviewed branch) |
+| Reviewed commits now on main | `3a0eacf`, `dc62dd1`, `033e068`, `10bd284` — all verified ancestors |
+| CI on the merge commit | run `46354323947` — **success** (job `test-build`) |
+| Deployments before merge | 30 |
+| Deployments 4 minutes after merge | **30** — no new record, no record for `ce0f1e2` |
+
+`render.yaml` gained only the `OWNER_IDENTITY_STORE` key (with `sync: false`, so the
+value stays in the dashboard). `autoDeploy: false` is still present. No live
+Render setting, environment variable, bucket or production data was touched.
+
+### What could not be verified
+
+- The Render **Auto-Deploy** setting itself. `api.render.com` is unreachable from
+  this sandbox and no Render API token exists here, so the switch was taken on
+  the user's word. The independent signal is the deployment record count: it did
+  not move (30 → 30), and PR #32's precedent produced two records within 34
+  seconds of a merge. This is strong evidence, not a direct read of the setting.
+- The live service's running commit. `/api/health` was not called: production is
+  out of scope for this step, and the free instance would cold-start.
+- A real R2/B2 round trip — unchanged from before; everything was measured
+  against an in-memory S3 and a local HTTP object store.
