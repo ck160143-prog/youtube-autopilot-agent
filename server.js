@@ -30,7 +30,7 @@ if (!fs.existsSync(path.join(distDir, "index.html"))) {
 const {
   AuthStore, sessionMiddleware, requireAuth, requireOwner, csrfMiddleware,
   cookieHeader, clearCookieHeader, readCookie, SESSION_COOKIE,
-  identityMode, identityVerification,
+  identityMode, identityVerification, recordIdentityVerification, identityDamageState,
 } = require("./lib/auth");
 const { remoteStorageFromEnv } = require("./lib/storage");
 const { createRateLimiter } = require("./lib/ratelimit");
@@ -46,12 +46,22 @@ app.set("trust proxy", 1);
 // a real write/read round trip against that store has succeeded.
 const identityLib = require("./lib/identity-store");
 const identityDriver = remoteStorageFromEnv(process.env);
+// Only an S3-compatible driver can hold durable identity. A config that says
+// "s3" but resolves to a local directory (for example STORAGE_LOCAL_DIR only) is
+// refused outright: verify() on a local path would pass and then be deleted with
+// the disk, which is the worst possible outcome.
+const identityLocalOnly = identityMode() === "s3" && !identityDriver && Boolean(process.env.STORAGE_LOCAL_DIR);
+if (identityLocalOnly) {
+  recordIdentityVerification({ ok: false, reason: "LOCAL_DRIVER" });
+  safeLogEarly("OWNER_IDENTITY_STORE=s3 is refused: STORAGE_LOCAL_DIR points at the app's own disk, which a deploy deletes");
+}
 const identityStore = (identityMode() === "s3" && identityDriver)
   ? identityLib.createIdentityStore(identityDriver)
   : null;
-if (identityMode() === "s3" && !identityDriver) {
+if (identityMode() === "s3" && !identityDriver && !identityLocalOnly) {
   // Configured but incomplete: this must not look like "durable". The gate stays
   // closed and the reason names the missing variables.
+  recordIdentityVerification({ ok: false, reason: "INCOMPLETE_S3_CONFIG" });
   safeLogEarly("OWNER_IDENTITY_STORE=s3 but STORAGE_S3_ENDPOINT/BUCKET/ACCESS_KEY/SECRET_KEY are incomplete");
 }
 const authStore = new AuthStore({ dir: dataRoot, identityStore }).load();
@@ -121,6 +131,8 @@ app.get("/api/auth/status", (req, res) => {
         verified: identityVerification().verified,
         lastCheck: identityVerification().at,
         detail: identityVerification().detail,
+        // F2: a copy that exists but cannot be read. Blocks access until fixed.
+        damaged: identityDamageState() ? identityDamageState().reason : null,
       },
     },
     access: blocked ? { blocked: true, code: blocked.code, message: blocked.message } : { blocked: false },

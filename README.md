@@ -229,7 +229,8 @@ never a fake success.
 | `APP_SESSION_SECRET` | for upload | ≥32 chars, encrypts the OAuth cookie |
 | `APP_ACCESS_KEY` | no | Optional extra API gate |
 | `OWNER_BOOTSTRAP_TOKEN` | for the owner | ≥16 chars, single use. The **only** way the owner account is created; the response returns a rotated token to put back in the environment. Unset = owner creation closed (fail closed) |
-| `OWNER_IDENTITY_STORE` | free-plan option | `s3` keeps `users.json` in the `STORAGE_S3_*` bucket, verified by a real write/read round trip at boot and restored after a redeploy. Without a disk this is what keeps the owner. A failed check stays fail-closed |
+| `OWNER_IDENTITY_STORE` | free-plan option | `s3` keeps `users.json` in the `STORAGE_S3_*` bucket, verified by a real write/read round trip at boot and restored after a redeploy. Without a disk this is what keeps the owner. A failed check, a damaged copy or a spent bootstrap token stays fail-closed |
+| `IDENTITY_CHECK_TIMEOUT_MS` | no | Whole-boot budget for that check (default 10000, capped at 60000). A hanging bucket cannot hold boot longer than this |
 | `OWNER_REQUIRE_PERSISTENT_STORAGE` | recommended | `1` refuses to run on a filesystem that does not survive a redeploy (the free plan), instead of letting a stranger own a wiped instance |
 | `APP_REGISTRATION_KEY` | no | Required to sign up after the first account (members only; never the owner) |
 | `API_RATE_LIMIT_MULTIPLIER` | no | Scales every rate limit (e.g. `0.5` halves them) |

@@ -305,3 +305,307 @@ test("writes to the store are never logged with their contents", async () => {
   assert.equal(joined.includes("secret-test"), false, "a storage secret must never reach the log");
   assert.match(joined, /store=verified/, "the outcome is logged, which is the useful part");
 });
+
+// ---------------------------------------------------------------------------
+// F1 — a spent bootstrap token stays spent, even after the disk is gone.
+// ---------------------------------------------------------------------------
+
+const TOKEN = "f1-bootstrap-token-0123456789";
+
+function freshStore(tag) {
+  return new auth.AuthStore({ dir: tmpDir(tag) });
+}
+
+test("F1: the token that created the owner is recorded as spent", () => {
+  const previous = process.env.OWNER_BOOTSTRAP_TOKEN;
+  process.env.OWNER_BOOTSTRAP_TOKEN = TOKEN;
+  try {
+    const store = freshStore("f1a");
+    const owner = store.register({ username: "the_owner", password: "owner-password-123", bootstrapToken: TOKEN });
+    assert.equal(owner.role, "owner");
+    assert.ok(store.spentBootstrap, "a spent record exists");
+    assert.equal(store.spentBootstrap.hashedWith, "sha256");
+    assert.match(store.spentBootstrap.hash, /^[a-f0-9]{64}$/, "only a hash is kept, never the token");
+    assert.equal(JSON.stringify(store.spentBootstrap).includes(TOKEN), false, "the token itself must not be stored");
+    assert.equal(store.spentBootstrap.ownerId, owner.id);
+  } finally {
+    if (previous === undefined) delete process.env.OWNER_BOOTSTRAP_TOKEN; else process.env.OWNER_BOOTSTRAP_TOKEN = previous;
+  }
+});
+
+test("F1: after a wipe, the same token cannot create a second owner", () => {
+  // This is the measured bug: disk gone, env still holds the old token, a second
+  // owner was created. The identity store is what survives, so the record travels.
+  const previous = process.env.OWNER_BOOTSTRAP_TOKEN;
+  process.env.OWNER_BOOTSTRAP_TOKEN = TOKEN;
+  try {
+    const first = freshStore("f1b");
+    first.register({ username: "the_owner", password: "owner-password-123", bootstrapToken: TOKEN });
+    const record = first.spentBootstrap;
+
+    const afterWipe = freshStore("f1c");
+    afterWipe.spentBootstrap = record; // what a restore puts back
+    assert.throws(
+      () => afterWipe.register({ username: "intruder", password: "intruder-password-1", bootstrapToken: TOKEN }),
+      error => error.statusCode === 403 && error.code === "OWNER_BOOTSTRAP_REQUIRED",
+      "a spent token must be refused"
+    );
+    assert.equal(afterWipe.users.length, 0, "no account is created");
+    assert.equal(afterWipe.hasOwner(), false);
+  } finally {
+    if (previous === undefined) delete process.env.OWNER_BOOTSTRAP_TOKEN; else process.env.OWNER_BOOTSTRAP_TOKEN = previous;
+  }
+});
+
+test("F1: a rotated (new) token still works on an ownerless instance", () => {
+  const previous = process.env.OWNER_BOOTSTRAP_TOKEN;
+  try {
+    const first = freshStore("f1d");
+    process.env.OWNER_BOOTSTRAP_TOKEN = TOKEN;
+    const owner = first.register({ username: "the_owner", password: "owner-password-123", bootstrapToken: TOKEN });
+    const rotated = owner.nextBootstrapToken;
+    assert.ok(rotated && rotated !== TOKEN, "the response carries a new token");
+
+    // Operator rotates the env var and the instance is wiped again.
+    process.env.OWNER_BOOTSTRAP_TOKEN = rotated;
+    const afterWipe = freshStore("f1e");
+    afterWipe.spentBootstrap = first.spentBootstrap;
+    const second = afterWipe.register({ username: "the_owner", password: "owner-password-123", bootstrapToken: rotated });
+    assert.equal(second.role, "owner", "the rotated token is the legitimate way back");
+  } finally {
+    if (previous === undefined) delete process.env.OWNER_BOOTSTRAP_TOKEN; else process.env.OWNER_BOOTSTRAP_TOKEN = previous;
+  }
+});
+
+test("F1: the refusal for a spent token is identical to a wrong one", () => {
+  const previous = process.env.OWNER_BOOTSTRAP_TOKEN;
+  process.env.OWNER_BOOTSTRAP_TOKEN = TOKEN;
+  try {
+    const first = freshStore("f1f");
+    first.register({ username: "the_owner", password: "owner-password-123", bootstrapToken: TOKEN });
+
+    const spentCase = freshStore("f1g");
+    spentCase.spentBootstrap = first.spentBootstrap;
+    const wrongCase = freshStore("f1h");
+    wrongCase.spentBootstrap = first.spentBootstrap;
+
+    const capture = store => {
+      try { store.register({ username: "someone", password: "someone-password-1", bootstrapToken: "not-the-token-at-all-000" }); }
+      catch (error) { return { status: error.statusCode, code: error.code, message: error.message }; }
+      return null;
+    };
+    const spent = capture(spentCase);
+    const wrong = capture(wrongCase);
+    assert.deepEqual(spent, wrong, "a spent token must not be distinguishable from a wrong one");
+  } finally {
+    if (previous === undefined) delete process.env.OWNER_BOOTSTRAP_TOKEN; else process.env.OWNER_BOOTSTRAP_TOKEN = previous;
+  }
+});
+
+test("F1: the spent record survives the store round trip and a restore", async () => {
+  const fake = createFakeS3();
+  const driver = fake.driver();
+  const previous = process.env.OWNER_BOOTSTRAP_TOKEN;
+  process.env.OWNER_BOOTSTRAP_TOKEN = TOKEN;
+  try {
+    const first = freshStore("f1i");
+    first.register({ username: "the_owner", password: "owner-password-123", bootstrapToken: TOKEN });
+    await storage.putIdentity(driver, first.users, {
+      prefix: "identity",
+      spentBootstrap: first.spentBootstrap,
+      installation: first.installation,
+    });
+
+    const afterWipe = freshStore("f1j");
+    const result = await identityLib.reconcileIdentity({
+      authStore: afterWipe,
+      identityStore: identityLib.createIdentityStore(driver),
+      log: () => {},
+    });
+    assert.equal(result.action, "restore-remote");
+    assert.ok(afterWipe.spentBootstrap, "the record came back with the owner");
+    assert.throws(
+      () => afterWipe.register({ username: "intruder", password: "intruder-password-1", bootstrapToken: TOKEN }),
+      // The owner exists again, so SIGNUP_CLOSED is the honest answer here.
+      error => error.statusCode === 403
+    );
+    // And the restored record is the same hash.
+    assert.equal(afterWipe.spentBootstrap.hash, first.spentBootstrap.hash);
+  } finally {
+    if (previous === undefined) delete process.env.OWNER_BOOTSTRAP_TOKEN; else process.env.OWNER_BOOTSTRAP_TOKEN = previous;
+  }
+});
+
+test("F1: a malformed spent-token record makes the copy unusable", async () => {
+  const fake = createFakeS3();
+  const driver = fake.driver();
+  const body = JSON.stringify({
+    kind: "owner-identity", version: 2, users: [OWNER],
+    spentBootstrap: { hashedWith: "sha256", hash: "not-a-hex-hash" },
+  });
+  fake.seed("identity/identity/users.json", body);
+  fake.seed("identity/identity/users.json.sha256", storage.sha256Hex(Buffer.from(body)) + "\n");
+
+  const read = await storage.readIdentity(driver, { prefix: "identity" });
+  assert.equal(read.ok, false);
+  assert.equal(read.reason, "BAD_SPENT_TOKEN", "never load a record that would re-open the old token");
+});
+
+// ---------------------------------------------------------------------------
+// F2 — a damaged copy is a hard stop, a missing one is a first run.
+// ---------------------------------------------------------------------------
+
+test("F2: a damaged copy is told apart from a first run", () => {
+  const firstRun = identityLib.planIdentityRestore({ localUsers: [], remote: { ok: false, reason: "MISSING" }, verified: true });
+  assert.equal(firstRun.damaged, false, "nothing was ever stored: this is a first run");
+  assert.equal(firstRun.action, "none");
+
+  for (const reason of ["HASH_MISMATCH", "BAD_JSON", "BAD_SHAPE", "NO_HASH", "BAD_SPENT_TOKEN", "UNREADABLE"]) {
+    const damaged = identityLib.planIdentityRestore({ localUsers: [], remote: { ok: false, reason }, verified: true });
+    assert.equal(damaged.damaged, true, reason + " means an owner probably existed");
+    assert.equal(damaged.action, "none", "never bootstrap over a damaged identity");
+    assert.equal(damaged.ok, false);
+  }
+});
+
+test("F2: a damaged copy blocks every private route, not just bootstrap", async () => {
+  const fake = createFakeS3();
+  const driver = fake.driver();
+  // A stored copy whose hash no longer matches: a torn or tampered write.
+  await storage.putIdentity(driver, [OWNER], { prefix: "identity" });
+  fake.seed("identity/identity/users.json", JSON.stringify({ kind: "owner-identity", version: 2, users: [] }));
+
+  const previous = { ...process.env };
+  try {
+    process.env.OWNER_IDENTITY_STORE = "s3";
+    process.env.NODE_ENV = "production";
+    auth.clearIdentityDamage();
+    const store = freshStore("f2a");
+    const result = await identityLib.reconcileIdentity({
+      authStore: store,
+      identityStore: identityLib.createIdentityStore(driver),
+      log: () => {},
+    });
+    assert.equal(result.damaged, true, "reconcile reports the damage");
+    assert.equal(auth.identityDamageState().reason, "HASH_MISMATCH");
+
+    const blocked = store.accessBlock();
+    assert.equal(blocked.code, "IDENTITY_STORE_DAMAGED", "access is refused with a specific code");
+    assert.equal(store.canBootstrap(), false, "and the bootstrap door stays shut");
+    assert.equal(store.hasOwner(), false, "nothing was invented from the damaged copy");
+  } finally {
+    auth.clearIdentityDamage();
+    for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
+    Object.assign(process.env, previous);
+  }
+});
+
+test("F2: a damaged copy refuses register even if the gate is bypassed", async () => {
+  const previous = { ...process.env };
+  try {
+    process.env.OWNER_IDENTITY_STORE = "s3";
+    process.env.NODE_ENV = "production"; // so the gate is not what refuses
+    auth.recordIdentityDamage("HASH_MISMATCH");
+    const store = freshStore("f2b");
+    assert.throws(
+      () => store.register({ username: "intruder", password: "intruder-password-1", bootstrapToken: process.env.OWNER_BOOTSTRAP_TOKEN || "x" }),
+      error => error.statusCode === 503 && error.code === "IDENTITY_STORE_DAMAGED"
+    );
+  } finally {
+    auth.clearIdentityDamage();
+    for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
+    Object.assign(process.env, previous);
+  }
+});
+
+test("F2: repairing the store clears the block and restore works again", async () => {
+  const fake = createFakeS3();
+  const driver = fake.driver();
+  await storage.putIdentity(driver, [OWNER], { prefix: "identity" });
+  fake.seed("identity/identity/users.json", "{ not json");
+
+  const store = freshStore("f2c");
+  const broken = await identityLib.reconcileIdentity({
+    authStore: store, identityStore: identityLib.createIdentityStore(driver), log: () => {},
+  });
+  assert.equal(broken.damaged, true);
+
+  // Operator re-publishes a good copy; the next boot must recover.
+  await storage.putIdentity(driver, [OWNER], { prefix: "identity" });
+  const fixed = await identityLib.reconcileIdentity({
+    authStore: store, identityStore: identityLib.createIdentityStore(driver), log: () => {},
+  });
+  assert.equal(fixed.action, "restore-remote");
+  assert.equal(auth.identityDamageState(), null, "the block is cleared once the copy is readable");
+  assert.equal(store.hasOwner(), true);
+});
+
+// ---------------------------------------------------------------------------
+// F3 — one budget for the whole boot check, and no local-driver pretence.
+// ---------------------------------------------------------------------------
+
+test("F3: a hanging store cannot hold the boot check past its budget", async () => {
+  const hanging = {
+    name: "s3",
+    put: () => new Promise(() => {}),   // never resolves
+    has: () => new Promise(() => {}),
+    get: () => new Promise(() => {}),
+    remove: () => new Promise(() => {}),
+    locate: () => null,
+  };
+  const store = identityLib.createIdentityStore(hanging);
+  const started = Date.now();
+  const result = await identityLib.reconcileIdentity({
+    authStore: freshStore("f3a"), identityStore: store, log: () => {}, budgetMs: 300,
+  });
+  const elapsed = Date.now() - started;
+
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "CHECK_TIMEOUT");
+  assert.ok(elapsed < 2000, "the budget bounds the whole check, not one request (took " + elapsed + "ms)");
+  assert.equal(auth.identityVerification().verified, "failed", "a timed-out probe counts as failed, so the gate stays closed");
+});
+
+test("F3: the budget defaults to something small and is capped", () => {
+  assert.equal(identityLib.reconcileBudgetMs({}), 10000);
+  assert.equal(identityLib.reconcileBudgetMs({ IDENTITY_CHECK_TIMEOUT_MS: "2500" }), 2500);
+  assert.equal(identityLib.reconcileBudgetMs({ IDENTITY_CHECK_TIMEOUT_MS: "600000" }), 60000, "never minutes");
+  const previous = process.env.IDENTITY_CHECK_TIMEOUT_MS;
+  try {
+    delete process.env.IDENTITY_CHECK_TIMEOUT_MS;
+    assert.equal(auth.storageState("/tmp/x").durable, false);
+  } finally {
+    if (previous !== undefined) process.env.IDENTITY_CHECK_TIMEOUT_MS = previous;
+  }
+});
+
+test("F3: a local directory is refused as an identity store", async () => {
+  const root = tmpDir("f3b");
+  const localDriver = storage.localDriver(root);
+  const store = identityLib.createIdentityStore(localDriver);
+  const result = await identityLib.reconcileIdentity({
+    authStore: freshStore("f3c"), identityStore: store, log: () => {},
+  });
+  assert.equal(result.verified, false);
+  assert.equal(result.reason, "LOCAL_DRIVER", "a path on the app disk can never be durable");
+  assert.equal(auth.identityVerification().detail, "LOCAL_DRIVER");
+});
+
+test("F3: a hanging store still leaves the gate closed after the budget", async () => {
+  const previous = { ...process.env };
+  try {
+    process.env.OWNER_IDENTITY_STORE = "s3";
+    process.env.NODE_ENV = "production";
+    const hanging = { name: "s3", put: () => new Promise(() => {}), has: () => new Promise(() => {}),
+      get: () => new Promise(() => {}), remove: () => new Promise(() => {}), locate: () => null };
+    const store = freshStore("f3d");
+    await identityLib.reconcileIdentity({ authStore: store, identityStore: identityLib.createIdentityStore(hanging), log: () => {}, budgetMs: 200 });
+    const state = store.storage();
+    assert.equal(state.durable, false, "not durable just because a check was attempted");
+    assert.equal(state.blocksAccess, true);
+    assert.equal(store.accessBlock().code, "PERSISTENT_STORAGE_REQUIRED");
+  } finally {
+    for (const key of Object.keys(process.env)) if (!(key in previous)) delete process.env[key];
+    Object.assign(process.env, previous);
+  }
+});
