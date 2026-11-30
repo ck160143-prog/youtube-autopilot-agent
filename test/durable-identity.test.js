@@ -873,3 +873,86 @@ test("timeout: the boot budget is bounded and independent of the request timeout
   assert.equal(identityLib.reconcileBudgetMs({ IDENTITY_CHECK_TIMEOUT_MS: "-1" }), 10000);
   assert.equal(identityLib.reconcileBudgetMs({ IDENTITY_CHECK_TIMEOUT_MS: "999999" }), 60000);
 });
+
+// ---------------------------------------------------------------------------
+// Review round 2 — edge cases that the first pass of F-1a/F-1b/F-1c missed.
+// ---------------------------------------------------------------------------
+
+test("F-1c: the revoked list survives a save and a reload", () => {
+  process.env.NODE_ENV = "development";
+  const dir = tmpDir("edge-reload");
+  const first = new auth.AuthStore({ dir });
+  first.markTokenSpent("edge-token-A-0123456789");
+  first.markTokenSpent("edge-token-B-0123456789");
+  first.users.push(OWNER);
+  first.saveUsers();
+
+  const reloaded = new auth.AuthStore({ dir }).load();
+  assert.equal(reloaded.spentBootstrapHistory.length, 1, "one rotated-away token is remembered");
+  assert.equal(reloaded.spentTokenMatches("edge-token-A-0123456789"), true, "and it is still refused");
+  assert.equal(reloaded.spentTokenMatches("edge-token-B-0123456789"), true);
+});
+
+test("F-1c: a restore into a fresh directory persists the revoked list", () => {
+  process.env.NODE_ENV = "development";
+  const dir = tmpDir("edge-restore");
+  // What reconcileIdentity does after reading the copy.
+  const store = new auth.AuthStore({ dir });
+  store.spentBootstrap = { hashedWith: "sha256", hash: "d".repeat(64) };
+  store.spentBootstrapHistory = [
+    { hashedWith: "sha256", hash: "e".repeat(64) },
+    { hashedWith: "sha256", hash: "f".repeat(64) },
+  ];
+  store.users.push(OWNER);
+  store.saveUsers();
+
+  const reloaded = new auth.AuthStore({ dir }).load();
+  assert.equal(reloaded.spentBootstrapHistory.length, 2, "both revoked tokens reached the file");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "users.json"), "utf8")).spentBootstrapHistory.length, 2);
+});
+
+test("F-1c: saving with an empty memory does not erase the file's history", () => {
+  process.env.NODE_ENV = "development";
+  const dir = tmpDir("edge-merge");
+  const first = new auth.AuthStore({ dir });
+  first.markTokenSpent("edge-keep-A-0123456789");
+  first.markTokenSpent("edge-keep-B-0123456789");
+  first.users.push(OWNER);
+  first.saveUsers();
+
+  // A store that loaded only users (no metadata) must still keep the record.
+  const minimal = new auth.AuthStore({ dir });
+  minimal.users.push(OWNER);
+  minimal.saveUsers();
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "users.json"), "utf8")).spentBootstrapHistory.length, 1);
+});
+
+test("F-1c: a non-string candidate is refused, never coerced or thrown on", () => {
+  process.env.NODE_ENV = "development";
+  const store = new auth.AuthStore({ dir: tmpDir("edge-types") });
+  store.markTokenSpent("edge-real-token-0123456789");
+  assert.equal(store.spentTokenMatches({ toString() { throw new Error("boom"); } }), false, "must not throw");
+  assert.equal(store.spentTokenMatches({ hash: "x" }), false);
+  assert.equal(store.spentTokenMatches(12345), false);
+  assert.equal(store.spentTokenMatches(null), false);
+  assert.equal(store.spentTokenMatches("edge-real-token-0123456789"), true);
+});
+
+test("F-1b: an existing copy with no owner and no spent record is damage", () => {
+  // A first run has no copy at all; an empty object is a store that was used and
+  // emptied. Only the spent-token record can tell them apart, so it must refuse.
+  const plan = identityLib.planIdentityRestore({
+    localUsers: [],
+    remote: { ok: true, users: [], sha256: "x" },
+    verified: true,
+  });
+  assert.equal(plan.action, "none");
+  assert.equal(plan.damaged, true);
+  assert.equal(plan.remoteProblem, "NO_OWNER_IN_COPY");
+});
+
+test("F-1b: a genuine first run (no copy at all) still allows bootstrap", () => {
+  const plan = identityLib.planIdentityRestore({ localUsers: [], remote: { ok: false, reason: "MISSING" }, verified: true });
+  assert.equal(plan.action, "none");
+  assert.equal(plan.damaged, false, "MISSING is a first run, not damage");
+});
