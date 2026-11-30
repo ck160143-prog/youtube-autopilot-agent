@@ -956,3 +956,38 @@ test("F-1b: a genuine first run (no copy at all) still allows bootstrap", () => 
   assert.equal(plan.action, "none");
   assert.equal(plan.damaged, false, "MISSING is a first run, not damage");
 });
+
+test("F-1c: a restore cannot un-revoke the token this instance had spent", () => {
+  // Measured bug: the copy's record replaced the local one, the local token left
+  // no trace, and it became valid again after the next reload.
+  process.env.NODE_ENV = "development";
+  const dir = tmpDir("edge-replace");
+  const first = new auth.AuthStore({ dir });
+  first.markTokenSpent("edge-local-token-0123456789");
+  first.users.push(OWNER);
+  first.saveUsers();
+
+  // What a restore does: overwrite the record with the store's own.
+  const restored = new auth.AuthStore({ dir }).load();
+  restored.spentBootstrap = { hashedWith: "sha256", hash: "9".repeat(64), at: new Date().toISOString() };
+  restored.saveUsers();
+
+  const reloaded = new auth.AuthStore({ dir }).load();
+  assert.equal(reloaded.spentTokenMatches("edge-local-token-0123456789"), true,
+    "the local token must stay revoked after a restore");
+  assert.equal(reloaded.spentTokenMatches("edge-local-token-0123456789".replace("local", "other")), false);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "users.json"), "utf8")).spentBootstrapHistory.length, 1,
+    "and it is remembered exactly once");
+});
+
+test("F-1c: repeated saves do not grow the revoked list", () => {
+  process.env.NODE_ENV = "development";
+  const dir = tmpDir("edge-stable");
+  const store = new auth.AuthStore({ dir });
+  store.markTokenSpent("edge-stable-token-0123456789");
+  store.users.push(OWNER);
+  store.saveUsers();
+  for (let index = 0; index < 3; index += 1) new auth.AuthStore({ dir }).load().saveUsers();
+  const onDisk = JSON.parse(fs.readFileSync(path.join(dir, "users.json"), "utf8"));
+  assert.equal((onDisk.spentBootstrapHistory || []).length, 0, "saving the same record adds nothing");
+});
