@@ -188,3 +188,62 @@ Totals after the fixes: **404 tests, 403 pass, 0 fail, 1 skipped**; build OK
 Still unproven, unchanged by this work: a real R2/B2 round trip, a live owner
 bootstrap, and the actual disk facts of the Render instance. **Not merged, not
 deployed, no env var changed, no bootstrap run.**
+
+---
+
+## Review round 2 — F-1a, F-1b, F-1c and the leftover items closed (`033e068`)
+
+The second review found that F1 only worked by accident in the live path. All of
+it is now fixed on the same branch, in three commits, each with tests that fail
+when the fix is removed.
+
+| # | Was (measured) | Now (measured) |
+|---|---|---|
+| **F-1a** HIGH | `saveUsers()` mirrored users **without** the metadata, so the durable copy always held `spent: NULL` and a leaked token worked again after a wipe | the mirror carries `spentBootstrap`, the revoked list and `installation`; the store now holds the record and keeps it across a redeploy |
+| **F-1b** MED | a copy with accounts but no owner was adopted, leaving an ownerless instance with bootstrap open → old token created an owner (201) | `NO_OWNER_IN_COPY` → `503 IDENTITY_STORE_DAMAGED`, bootstrap closed. An existing but **empty** copy is treated the same way; a genuine first run (no copy, `MISSING`) still opens bootstrap |
+| **F-1c** MED | rotation forgot the previous token (the list was read and restored but never written), so only the newest token was refused | the outgoing record moves into a capped (20), de-duplicated revoked list that is checked on every attempt, survives reload, restore and re-save, and cannot be erased by a restore |
+| **Redaction** | `redactSecrets` had no `STORAGE_S3_*` names | access key, secret key, bootstrap token, `AKIA/ASIA` ids, `X-Amz-Signature`/`Credential` and 40-char secrets are stripped before a log line or a response |
+| **Timeouts** | `STORAGE_TIMEOUT_MS` was unbounded (`"abc"` silently became 30s, huge values disabled it) | one resolver: default 30000, min 1000, **max 60000**; the boot budget stays separate (10000, max 60000) |
+| **Docs** | no ceiling, no checklist | README has the ceiling and a ten-row object-store checklist; `.env.example` explains both timeouts |
+
+### Edge cases found by reviewing the fix itself (third pass)
+
+| Case | Was | Now |
+|---|---|---|
+| Non-string token (a parsed object) | `String()` outside a guard → **500** instead of a refusal | only a string is a token; anything else is refused, no throw |
+| Restore into a fresh directory | the copy's revoked list could be lost on the next save | records are merged (union, de-duplicated, capped) and the merged list is written |
+| Restore replacing the local record | the token this instance had spent left no trace → **valid again after reload** | the superseded record is folded into the revoked list |
+
+### Measured end to end (real server, real HTTP object store)
+
+| Scenario | Result |
+|---|---|
+| bootstrap → redeploy | `201`, store holds the record, redeploy restores the owner and the record |
+| replay an old / rotated token | `403` (owner row present) or `503 IDENTITY_STORE_DAMAGED` |
+| owner overwrite | `409`, password hash unchanged, one owner |
+| ownerless copy / damaged checksum / bad JSON / missing checksum / wrong credentials | `503`, bootstrap closed, private routes `503` |
+| members-only local + remote owner | `local-members-only`, the remote owner is not adopted |
+
+### Verification
+
+| Item | Result |
+|---|---|
+| Tests | **425 total, 424 pass, 0 fail, 1 skipped** (21 new cases since `78ec05c`) |
+| Build | OK, 64 files, 353.8 KB |
+| `npm audit --omit=dev` | 0 |
+| CI | `46346897950` (`3a0eacf`), `46347695460` (`dc62dd1`), `46348327649` (`033e068`) — all green |
+| Revert-verify | 10 reverts, each failing exactly its own test(s) |
+| Rollback | `git revert --no-commit 033e068 dc62dd1 3a0eacf` → **byte-identical** to `78ec05c`; each commit also reverts cleanly individually |
+
+### Known limits (unchanged)
+
+- A real Cloudflare R2 / B2 round trip has still not been performed. Everything
+  above is an in-memory S3 and a local HTTP object store.
+- `IDENTITY_CHECK_TIMEOUT_MS` / `STORAGE_TIMEOUT_MS` is an availability trade-off,
+  not a security one: on a very slow bucket the check fails closed.
+- `maximum 20` revoked tokens: rotating more than twenty times drops the oldest
+  revocations. Far beyond a real deployment, but it is a bound, not infinity.
+- The `browser: characters reload after sign-out` test is flaky under load
+  (failed once in CI, passed on re-run and 3/3 locally); unrelated to this work.
+
+**Not merged, not deployed, no environment variable changed, no bootstrap run.**
