@@ -1,0 +1,149 @@
+# Free-plan durable owner identity — patch report (B1 + B2)
+
+Branch `arena/9e73f06f-youtube-autopilot-agent` · commit **`7e19c7d`** · CI run
+**46336734918** (success) · **not merged, not deployed, no env var changed.**
+
+The problem this answers: a Render free instance has no persistent disk, so
+`users.json` disappears on every deploy. The identity gate then refuses to open
+(`503 PERSISTENT_STORAGE_REQUIRED`) — correct, but it makes the free plan
+unusable. This adds a second, disk-free way to be durable **without** reopening
+the takeover path.
+
+---
+
+## 1. What changed, file by file
+
+| File | Change | Why |
+|---|---|---|
+| `lib/storage.js` | `identitySnapshot`, `putIdentity`, `readIdentity`, `verifyStorage`, `remoteStorageFromEnv` | the identity copy, its hash sidecar, the real round trip, and a remote-only driver so a local fallback can never be mistaken for durability |
+| `lib/identity-store.js` *(new)* | `planIdentityRestore` (pure), `createIdentityStore`, `reconcileIdentity` | the decision table for "what does a boot do", testable without a network |
+| `lib/auth.js` | `identityMode`, `identityState`, `recordIdentityVerification`, `identityVerification`; `storageState` gains `diskDurable`, `identity`, `identityDurable`; `AuthStore` gains `identityStore`, `replaceUsers()`, background publish in `saveUsers()` | the gate now has a second, verified way to be durable; local file stays the source of truth |
+| `server.js` | identity store wired before the gate; `identityReady` reconciliation at boot; `/api/auth/status` reports `storage.identity` | no window where a wiped instance could be claimed; operators get a boolean verdict |
+| `build.js` | `lib/identity-store.js` added to the archive manifest | without it the downloaded/started build crashes |
+| `render.yaml`, `README.md`, `.env.example` | document `OWNER_IDENTITY_STORE` and the free buckets | the setting must be discoverable, not folklore |
+| `test/durable-identity.test.js` *(new, 19 tests)*, `test/helpers/fake-s3.js` *(new)* | the security suite and an in-memory S3 |
+
+## 2. The rule, in the order it matters
+
+1. **A copy that is missing, unreadable, hash-mismatched or malformed is never
+   loaded.** Every failure returns `{ok:false, reason}`; none of them leads to
+   "let the next account be owner".
+2. **A live local owner always wins.** A remote copy never overwrites an existing
+   owner: restoring over a working identity could resurrect a deleted account or
+   downgrade a password.
+3. **Restore only into an empty identity.** If local accounts exist but none is an
+   owner (members only), a remote owner is **not** grafted on — that would
+   recreate an account the operator removed.
+4. **"Configured" is not "durable".** `OWNER_IDENTITY_STORE=s3` opens the gate only
+   after a real `put → has → get → delete` round trip succeeded. A typo'd bucket
+   or a revoked key degrades to the same 503 as today.
+5. **Sessions never leave the box.** Only `users.json` (scrypt hashes) travels.
+   Nothing is logged; the log line carries `store=verified source=remote
+   action=restore-remote` and nothing else.
+
+## 3. Tests
+
+```
+npm test                 390 tests, 389 pass, 0 fail, 1 skipped
+                         (skip = pre-existing opt-in 30-min render)
+node build.js            Build OK — 64 files, 346.0 KB
+npm audit --omit=dev     0 vulnerabilities
+```
+
+New suite `test/durable-identity.test.js` — 19 tests, covering the round trip,
+corruption, shape/hash, accounts without a password hash, sessions excluded, the
+probe, the pure decision table, three full redeploy scenarios, and the log.
+
+### Revert-verification (each fix removed → which test fails)
+
+| # | Fix removed | Failing test(s) |
+|---|---|---|
+| R1 | `identityDurable = mode === "s3"` (configured counts as durable) | 18 |
+| R2 | hash comparison skipped on read | 2 |
+| R3 | records without `passwordHash` accepted | 5 |
+| R4 | remote copy overwrites a live local owner | 10, 17 |
+| R5 | probe does no write (HEAD only) | 7, 15, 16, 17, 19 |
+| R6 | identity file contents logged | 19 |
+| R7 | members-only instance accepts a remote owner | 13 |
+| R8 | identity `kind`/shape check removed | 4 |
+
+R7 initially "passed" with the revert in place because the string patch did not
+apply. It was re-applied with an `assert` on the anchor and then failed test 13
+as it should. Recorded because a revert that silently does nothing is worse than
+no revert.
+
+## 4. End-to-end, on an ephemeral directory with a real HTTP object store
+
+```
+1. boot (fresh, empty): durable/identity   true / verified
+2. bootstrap owner                         201 role=owner
+3. private route as owner                  200
+4. store has identity objects              2 object(s)
+-- "redeploy": the data directory is replaced with a new empty one --
+5. after redeploy: owner present           true
+6. after redeploy: durable/blocked         true / false
+7. owner sign-in after redeploy            200
+8. private route after redeploy            200
+9. anonymous private route                 401
+10. forged session cookie                  401
+11. same token reused for 2nd owner        403 SIGNUP_CLOSED
+12. wrong token                            403 SIGNUP_CLOSED
+```
+
+And with no store configured (today's live configuration), measured unchanged:
+
+```
+durable:false  identity.verified:"unknown"  blocked:true
+code:PERSISTENT_STORAGE_REQUIRED            /api/projects 503
+```
+
+## 5. Security risks — stated plainly
+
+| Risk | Status |
+|---|---|
+| Bucket leak exposes password hashes | **Real.** scrypt hashes only, never plaintext, never sessions. Mitigation: bucket credentials must be R2/B2 API tokens scoped to one bucket; a leaked bucket is an offline-cracking problem, not an account-takeover one. |
+| Bucket credentials live in env | Same exposure class as the existing `STORAGE_S3_SECRET_KEY`. Never logged, never echoed by any endpoint. |
+| An attacker who can **write** the bucket can inject an owner | Only when local identity is empty. The injected account needs a valid password hash the attacker knows, and the instance must have lost its local file. That is the same power as "you own the bucket", which already implies control of the backups. |
+| Stale copy resurrects a deleted account | Prevented by rule 2: local always wins; remote restore only into an empty identity. |
+| Torn write halves the identity | The hash sidecar is written second; a mismatch is refused. |
+| Probe passes but the bucket is eventually lost | Out of scope: a bucket that accepts a write and loses it later cannot be detected by any boot probe. |
+| Free-plan instance still loses projects/renders on deploy | **True** — this patch keeps the *owner*, not the videos. Project backup to the same bucket already exists (`backupFinishedProject`). |
+| Rate limiter, job lock remain in-memory | Unchanged, pre-existing single-instance limits. |
+
+## 6. Rollback
+
+Nothing is applied anywhere yet, so rollback is a branch operation:
+
+```bash
+git revert 7e19c7d        # or: git checkout c57fad6 -- <files>
+```
+
+At runtime, with the code deployed but the setting absent, behaviour is
+**byte-identical to before** (`OWNER_IDENTITY_STORE` unset → `mode:"local"` →
+the same 503 as today). So even after a future merge, removing the env var is a
+complete runtime rollback with no data migration.
+
+## 7. To use it on the free plan (not done, needs your go-ahead)
+
+1. Create a free bucket: **Cloudflare R2** (10 GB, no egress fee) is the first
+   choice; Backblaze B2 (10 GB) and Supabase Storage (1 GB, S3-compatible) are
+   equivalents.
+2. In Render → Environment, set:
+   `OWNER_IDENTITY_STORE=s3`, `STORAGE_S3_ENDPOINT`,
+   `STORAGE_S3_BUCKET`, `STORAGE_S3_ACCESS_KEY`, `STORAGE_S3_SECRET_KEY`,
+   and `STORAGE_S3_REGION=auto` for R2.
+3. Save + **Manual Deploy**. Then `GET /api/auth/status` should report
+   `storage.identity.verified:"verified"`, `storage.durable:true`,
+   `access.blocked:false`.
+4. Only then bootstrap the owner with the one-time token.
+
+Note: the existing project backup uses the **same** `STORAGE_S3_*` variables, so
+this one bucket covers both the owner identity and the rendered videos.
+
+## 8. Not done, not claimed
+
+- No merge, no deploy, no restart, no env change, no migration, no bootstrap.
+- The live service is untouched and still fails closed.
+- Not verified against a real R2/B2 account: the driver is tested against an
+  in-memory S3 and a local HTTP object store. Signing is unchanged and already
+  covered by the existing SigV4 tests, but a real account is unproven.
