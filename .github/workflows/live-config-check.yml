@@ -1,0 +1,86 @@
+name: Live config check (temporary, read-only, no secrets)
+# TEMPORARY. Read-only verification: GETs plus one intentionally-wrong login to
+# show refusals are uniform. NO registration, NO bootstrap attempt, NO token.
+# Deleted immediately after the measurement; never merged to main.
+on: push
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Read-only observations
+        run: |
+          set -u
+          exec > >(tee /tmp/check.txt) 2>&1
+          BASE="https://youtube-autopilot-agent-1.onrender.com"
+
+          echo "== measurement time (UTC) =="
+          date -u
+          echo
+
+          echo "== 1. GET /api/auth/status =="
+          curl -sS -m 60 -o /tmp/s.json -w "http_status=%{http_code}\n" "$BASE/api/auth/status" || echo "curl=failed"
+          cat /tmp/s.json; echo
+          echo
+
+          echo "== 2. GET /api/health =="
+          curl -sS -m 60 -o /tmp/h.json -w "http_status=%{http_code}\n" "$BASE/api/health" || echo "curl=failed"
+          cat /tmp/h.json; echo
+          echo
+
+          echo "== 3. GET / (build timestamp of the running deploy) =="
+          curl -sS -m 60 -D /tmp/root.h -o /tmp/index.html "$BASE/" || echo "curl=failed"
+          echo "last_modified=$(grep -i '^last-modified:' /tmp/root.h | tr -d '\r' | cut -d' ' -f2-)"
+          echo "etag=$(grep -i '^etag:' /tmp/root.h | tr -d '\r' | cut -d' ' -f2-)"
+          echo "index_bytes=$(wc -c < /tmp/index.html)"
+          grep -q 'authBootstrapToken' /tmp/index.html && echo "build_contains_merge: YES" || echo "build_contains_merge: NO"
+          echo
+
+          echo "== 4. anonymous private route (must be refused) =="
+          curl -sS -m 60 -o /tmp/p1.json -w "http_status=%{http_code}\n" "$BASE/api/projects" || echo "curl=failed"
+          head -c 160 /tmp/p1.json; echo
+          echo
+
+          echo "== 5. forged session cookie (must be refused) =="
+          curl -sS -m 60 -o /tmp/p2.json -w "http_status=%{http_code}\n" \
+            -H "Cookie: baba_session=forged-never-issued-session-id-000" "$BASE/api/projects" || echo "curl=failed"
+          head -c 160 /tmp/p2.json; echo
+          echo
+
+          echo "== 6. wrong login, unknown user (one request; refusal must be uniform) =="
+          curl -sS -m 60 -o /tmp/l1.json -w "http_status=%{http_code}\n" -X POST \
+            -H "Content-Type: application/json" \
+            -d '{"username":"no_such_owner_here","password":"wrong-password-000"}' \
+            "$BASE/api/auth/login" || echo "curl=failed"
+          cat /tmp/l1.json; echo
+          echo "bytes=$(wc -c < /tmp/l1.json)"
+          echo "sha256=$(sha256sum /tmp/l1.json | cut -d' ' -f1)"
+          echo
+
+          echo "== 7. derived readings (booleans only, never a secret) =="
+          grep -q '"bootstrapTokenConfigured":true' /tmp/s.json && echo "bootstrapTokenConfigured=TRUE" || echo "bootstrapTokenConfigured=FALSE"
+          grep -q '"durable":true' /tmp/s.json && echo "storage.durable=TRUE" || echo "storage.durable=FALSE"
+          grep -q '"blocked":true' /tmp/s.json && echo "access.blocked=TRUE" || echo "access.blocked=FALSE"
+          grep -q '"required":true' /tmp/s.json && echo "storage.required=TRUE" || echo "storage.required=FALSE"
+          grep -q '"privateAccess":true' /tmp/s.json && echo "privateAccess=TRUE (an owner exists)" || echo "privateAccess=FALSE (no owner yet)"
+          echo
+
+      - name: Publish the measurement as a PR comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "### Live config check (automated, read-only, no secrets)"
+            echo ""
+            echo "Target: https://youtube-autopilot-agent-1.onrender.com"
+            echo ""
+            echo '```'
+            cat /tmp/check.txt
+            echo '```'
+          } > /tmp/comment.md
+          gh pr comment 32 --repo "$GITHUB_REPOSITORY" --body-file /tmp/comment.md
