@@ -8,6 +8,12 @@ const path = require("path");
 
 const dataRoot = process.env.DATA_DIR || path.join(__dirname, "data");
 
+// Logging helper usable before the redacting logger is defined further down.
+// Never prints a path, a token or a file's contents.
+function safeLogEarly(message) {
+  try { console.log("[identity] " + String(message).slice(0, 200)); } catch (_) { /* logging must not crash boot */ }
+}
+
 const app = express();
 
 // Render payloads contain base64-encoded scene images plus narration; allow the documented 12 MB image + 8 MB audio payload with base64 overhead.
@@ -24,14 +30,41 @@ if (!fs.existsSync(path.join(distDir, "index.html"))) {
 const {
   AuthStore, sessionMiddleware, requireAuth, requireOwner, csrfMiddleware,
   cookieHeader, clearCookieHeader, readCookie, SESSION_COOKIE,
+  identityMode, identityVerification, recordIdentityVerification, identityDamageState,
 } = require("./lib/auth");
+const { remoteStorageFromEnv } = require("./lib/storage");
 const { createRateLimiter } = require("./lib/ratelimit");
 const researchLib = require("./lib/research");
 const insightsLib = require("./lib/insights");
 const { redactSecrets, readSecret, keyShape } = require("./lib/setup");
 
 app.set("trust proxy", 1);
-const authStore = new AuthStore({ dir: dataRoot }).load();
+
+// Durable owner identity. Configured with OWNER_IDENTITY_STORE=s3 plus the
+// existing STORAGE_S3_* variables (Cloudflare R2 / Backblaze B2 / any
+// S3-compatible endpoint). The gate below only opens on an ephemeral disk after
+// a real write/read round trip against that store has succeeded.
+const identityLib = require("./lib/identity-store");
+const identityDriver = remoteStorageFromEnv(process.env);
+// Only an S3-compatible driver can hold durable identity. A config that says
+// "s3" but resolves to a local directory (for example STORAGE_LOCAL_DIR only) is
+// refused outright: verify() on a local path would pass and then be deleted with
+// the disk, which is the worst possible outcome.
+const identityLocalOnly = identityMode() === "s3" && !identityDriver && Boolean(process.env.STORAGE_LOCAL_DIR);
+if (identityLocalOnly) {
+  recordIdentityVerification({ ok: false, reason: "LOCAL_DRIVER" });
+  safeLogEarly("OWNER_IDENTITY_STORE=s3 is refused: STORAGE_LOCAL_DIR points at the app's own disk, which a deploy deletes");
+}
+const identityStore = (identityMode() === "s3" && identityDriver)
+  ? identityLib.createIdentityStore(identityDriver)
+  : null;
+if (identityMode() === "s3" && !identityDriver && !identityLocalOnly) {
+  // Configured but incomplete: this must not look like "durable". The gate stays
+  // closed and the reason names the missing variables.
+  recordIdentityVerification({ ok: false, reason: "INCOMPLETE_S3_CONFIG" });
+  safeLogEarly("OWNER_IDENTITY_STORE=s3 but STORAGE_S3_ENDPOINT/BUCKET/ACCESS_KEY/SECRET_KEY are incomplete");
+}
+const authStore = new AuthStore({ dir: dataRoot, identityStore }).load();
 const rateLimit = createRateLimiter({ multiplier: Number(process.env.API_RATE_LIMIT_MULTIPLIER) || 1 });
 
 app.use("/api", sessionMiddleware(authStore));
@@ -91,6 +124,16 @@ app.get("/api/auth/status", (req, res) => {
       required: storage.required,
       // The path itself is not exposed: it can name a host layout.
       reason: storage.durable ? null : storage.reason,
+      // Where the owner's identity is kept, and whether a real round trip to it
+      // has succeeded. Booleans only: never a key, a bucket URL or a hash.
+      identity: {
+        mode: storage.identity ? storage.identity.mode : "local",
+        verified: identityVerification().verified,
+        lastCheck: identityVerification().at,
+        detail: identityVerification().detail,
+        // F2: a copy that exists but cannot be read. Blocks access until fixed.
+        damaged: identityDamageState() ? identityDamageState().reason : null,
+      },
     },
     access: blocked ? { blocked: true, code: blocked.code, message: blocked.message } : { blocked: false },
     user: req.user || null,
@@ -2951,6 +2994,19 @@ app.use((error, req, res, next) => {
 
 // 6. सर्वर शुरू करना
 
+// Runs once at boot. Until it finishes, an ephemeral disk with a configured
+// store stays fail-closed (identity not yet verified), so there is no window in
+// which a wiped instance could be claimed.
+const identityReady = identityLib.reconcileIdentity({
+  authStore,
+  identityStore,
+  log: line => safeLogEarly(line),
+}).catch(error => {
+  // A throw here must never become "open": record the failure and stay closed.
+  safeLogEarly("Identity reconciliation failed: " + String(error.message || error).slice(0, 120));
+  return { verified: false, action: "none", source: "none", ok: false, reason: "RECONCILE_FAILED" };
+});
+
 const PORT = process.env.PORT || 3000;
 
 // Allow node:test to import retry/quota helpers without binding a server port.
@@ -2974,4 +3030,4 @@ if (bootRecovery.requeued.length || bootRecovery.failed.length) {
     bootRecovery.failed.length + " failed");
 }
 
-module.exports = { app, getStatus, ownsRecordForTests: (req, record) => ownsRecord(req, record), googleFetch, uploadFetch, GOOGLE_TIMEOUT_MS, UPLOAD_TIMEOUT_MS, normalizeYoutubeTags, validateScheduleAt, buildVideoStatus, validateAnalyticsRange, shapeAnalyticsReport, isNetworkError, networkErrorDetail, isQuotaError, extractRetryHint, quotaInfo, withTemporaryRetries, generateTextWithQuotaFallback, getPcmDurationSeconds, setAIClientFactoryForTests, resetAIClientFactory };
+module.exports = { app, identityReady, getStatus, ownsRecordForTests: (req, record) => ownsRecord(req, record), googleFetch, uploadFetch, GOOGLE_TIMEOUT_MS, UPLOAD_TIMEOUT_MS, normalizeYoutubeTags, validateScheduleAt, buildVideoStatus, validateAnalyticsRange, shapeAnalyticsReport, isNetworkError, networkErrorDetail, isQuotaError, extractRetryHint, quotaInfo, withTemporaryRetries, generateTextWithQuotaFallback, getPcmDurationSeconds, setAIClientFactoryForTests, resetAIClientFactory };
