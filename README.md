@@ -231,6 +231,7 @@ never a fake success.
 | `OWNER_BOOTSTRAP_TOKEN` | for the owner | ≥16 chars, single use. The **only** way the owner account is created; the response returns a rotated token to put back in the environment. Unset = owner creation closed (fail closed) |
 | `OWNER_IDENTITY_STORE` | free-plan option | `s3` keeps `users.json` in the `STORAGE_S3_*` bucket, verified by a real write/read round trip at boot and restored after a redeploy. Without a disk this is what keeps the owner. A failed check, a damaged copy or a spent bootstrap token stays fail-closed |
 | `IDENTITY_CHECK_TIMEOUT_MS` | no | Whole-boot budget for that check (default 10000, capped at 60000). A hanging bucket cannot hold boot longer than this |
+| `STORAGE_TIMEOUT_MS` | no | Timeout for one object-store request (default 30000, minimum 1000, **maximum 60000**). Values that are not numbers fall back to the default; the ceiling is enforced so a single request cannot exceed the boot budget |
 | `OWNER_REQUIRE_PERSISTENT_STORAGE` | recommended | `1` refuses to run on a filesystem that does not survive a redeploy (the free plan), instead of letting a stranger own a wiped instance |
 | `APP_REGISTRATION_KEY` | no | Required to sign up after the first account (members only; never the owner) |
 | `API_RATE_LIMIT_MULTIPLIER` | no | Scales every rate limit (e.g. `0.5` halves them) |
@@ -238,6 +239,28 @@ never a fake success.
 | `RHUBARB_PATH` | no | Native Rhubarb binary (WASM build is the fallback) |
 | `FFMPEG_PATH` | no | Explicit FFmpeg binary |
 | `FFMPEG_PRESET` | no | x264 preset (default `veryfast`) |
+
+### Object-store / owner-identity checklist (free plan)
+
+Set these together; a half-configured store is refused rather than trusted.
+
+| # | Variable | Value | Why it matters |
+|---|---|---|---|
+| 1 | `OWNER_IDENTITY_STORE` | `s3` | Turns on the durable identity copy |
+| 2 | `STORAGE_S3_ENDPOINT` | `https://<accountid>.r2.cloudflarestorage.com` | R2 endpoint (no bucket name in it) |
+| 3 | `STORAGE_S3_BUCKET` | e.g. `baba-videos` | Must exist; download is not enough, the token needs **Object Read + Write** |
+| 4 | `STORAGE_S3_ACCESS_KEY` / `STORAGE_S3_SECRET_KEY` | R2 token pair | Scoped to that one bucket. These are secrets: they are redacted from logs |
+| 5 | `STORAGE_S3_REGION` | `auto` | R2 rejects a wrong region |
+| 6 | `STORAGE_S3_PREFIX` | `baba` (default) | Keeps identity and backups apart from other objects |
+| 7 | `DATA_DIR` | unset on free plan | There is no disk; the store is what survives |
+| 8 | `STORAGE_TIMEOUT_MS` | `30000` (default) · max `60000` | One request must not hang |
+| 9 | `IDENTITY_CHECK_TIMEOUT_MS` | `10000` (default) · max `60000` | Whole boot check must not hang |
+| 10 | `OWNER_BOOTSTRAP_TOKEN` | ≥16 chars | Add only for the one bootstrap call, then replace with the rotated value |
+
+Behaviour at boot, in one line: a verified store restores the owner; a store that
+fails, hangs, is half-configured, points at a local path, or holds a **damaged or
+owner-less** copy keeps every private route closed (`503`), and no bootstrap
+token can open it.
 | `CAPTION_FONT_FILE` | no | Devanagari TTF for burned captions/thumbnail |
 | `DATA_DIR` | recommended | Where users, sessions, projects and characters live (default `./data`). Without a durable path, production refuses to create the owner |
 
