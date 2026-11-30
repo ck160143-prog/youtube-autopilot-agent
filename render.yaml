@@ -65,6 +65,19 @@ services:
       # the safe state for an instance that will never be claimed.
       - key: OWNER_BOOTSTRAP_TOKEN
         sync: false
+      # ---- Free plan without a disk (no paid upgrade) ----------------------
+      # Owner identity does not have to live on an attached disk. With
+      # OWNER_IDENTITY_STORE=s3 (plus the STORAGE_S3_* block below) users.json is
+      # mirrored to the object bucket, verified by a real write/read/delete round
+      # trip at boot, and restored when the disk is wiped by a deploy.
+      #   * a free bucket is enough: Cloudflare R2 (10 GB), Backblaze B2 (10 GB),
+      #     or Supabase Storage (S3-compatible, 1 GB)
+      #   * "configured" is not "durable": if the round trip fails, the instance
+      #     stays fail-closed (503) exactly as it does today
+      #   * sessions are never copied; only password hashes travel, and the hash
+      #     of the copy is verified before a byte is trusted
+      - key: OWNER_IDENTITY_STORE
+        sync: false
       # Refuse to run without durable identity. Set to 1 on any deployment whose
       # filesystem does not survive a redeploy: the free plan included. The app
       # then answers 503 instead of letting a stranger own a wiped instance.

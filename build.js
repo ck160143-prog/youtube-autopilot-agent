@@ -38,6 +38,7 @@ const MANIFEST = [
   "lib/ratelimit.js",
   "lib/research.js",
   "lib/storage.js",
+  "lib/identity-store.js",
   "lib/setup.js",
   "lib/renderer.js",
   "lib/story.js",
