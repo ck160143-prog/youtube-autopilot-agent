@@ -147,3 +147,44 @@ this one bucket covers both the owner identity and the rendered videos.
 - Not verified against a real R2/B2 account: the driver is tested against an
   in-memory S3 and a local HTTP object store. Signing is unchanged and already
   covered by the existing SigV4 tests, but a real account is unproven.
+
+---
+
+## Follow-up — F1, F2, F3 closed (commit `9f42d30`, CI `46340314621` success)
+
+The review of `7e19c7d` left three real openings. All three are now fixed on the
+same branch, with tests that fail when the fix is removed.
+
+| # | Was | Now |
+|---|---|---|
+| **F1** HIGH | After a disk wipe, the bootstrap token that had already created the owner created a **second** owner — "spent" was only implied by "an owner exists", and the owner was gone | The token's sha256 is recorded as spent and travels in the identity snapshot; a spent token is refused with the *same* 403 as a wrong one (no oracle). Measured after wipe: **403, no account** |
+| **F2** MED | A copy that existed but could not be read (bad hash, bad JSON, wrong shape) was treated like a first run → **201 owner** | Damaged is now distinct from MISSING. Access is refused as `503 IDENTITY_STORE_DAMAGED`, bootstrap stays closed, `register()` refuses again if the gate is bypassed. A malformed spent-token record is rejected at parse time |
+| **F3** MED | Timeouts were per-request, so five sequential requests held boot 4.2s at a 2s setting, and the default could run to minutes | One budget for the whole check: default 10s, capped 60s (`IDENTITY_CHECK_TIMEOUT_MS`). Measured at a 1.5s budget: **1695ms, gate closed**. A local directory can no longer pose as a durable store |
+
+Measured end-to-end on a real server (real HTTP object store, not a mock):
+
+| Scenario | Result |
+|---|---|
+| F1 — owner created, disk wiped, same token reused | `403`, zero accounts created |
+| F2 — identity copy damaged (probe still healthy) | `damaged: HASH_MISMATCH`, `503 IDENTITY_STORE_DAMAGED`, bootstrap `false`, `/api/projects` `503`, register `503` |
+| F3 — bucket accepts the connection, never answers | check ends **1695ms** at a 1500ms budget, `verified: failed`, access blocked `503` |
+
+**Revert-verification** (each fix removed in turn, named test must fail):
+
+| Revert | Failing tests |
+|---|---|
+| spent-token check removed | 21 |
+| token not recorded after creation | 20, 21, 24 |
+| damaged treated as first run | 26, 27, 29 |
+| `accessBlock` ignores damage | 27 |
+| budget race removed | 30, 31, 32, 33 |
+| local driver accepted | 32 |
+| budget cap removed | 31 |
+| `register()` damage guard removed | 28 |
+
+Totals after the fixes: **404 tests, 403 pass, 0 fail, 1 skipped**; build OK
+(64 files, 350.3 KB); `npm audit --omit=dev` **0**.
+
+Still unproven, unchanged by this work: a real R2/B2 round trip, a live owner
+bootstrap, and the actual disk facts of the Render instance. **Not merged, not
+deployed, no env var changed, no bootstrap run.**
